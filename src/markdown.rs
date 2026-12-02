@@ -482,10 +482,18 @@ fn styled_markdown(src: &str, palette: MarkdownPalette) -> String {
                 push_text(&mut out, &text, sub > 0, sup > 0);
             }
             Event::Code(code) => {
-                out.push_str(&color_span(
-                    &code_span(&code),
-                    palette.inline_code,
-                ));
+                // Do not emit a markdown code span here. Slint's text layout
+                // draws an inline-code capsule under every glyph run covered
+                // by a code span; mixed CJK/Latin text is split into several
+                // fallback runs, which paints a separate box around each run
+                // (and a tiny box around every underscore in file names).
+                // Escaped plain text inside a color span keeps the inline-code
+                // styling without those per-run capsules.
+                let mut escaped = String::with_capacity(code.len());
+                for c in code.chars() {
+                    push_escaped(&mut escaped, c);
+                }
+                out.push_str(&color_span(&escaped, palette.inline_code));
             }
             Event::SoftBreak => out.push(' '),
             Event::HardBreak => out.push('\n'),
@@ -722,22 +730,6 @@ fn is_alert_marker(line: &str) -> bool {
         line.to_ascii_uppercase().as_str(),
         "[!NOTE]" | "[!TIP]" | "[!IMPORTANT]" | "[!WARNING]" | "[!CAUTION]"
     )
-}
-
-/// Wraps inline code in a backtick fence long enough for its contents.
-fn code_span(code: &str) -> String {
-    let mut longest = 0usize;
-    let mut run = 0usize;
-    for c in code.chars() {
-        if c == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let fence = "`".repeat(longest + 1);
-    format!("{fence} {code} {fence}")
 }
 
 /// Wraps already-escaped inline markdown in a font color tag.
@@ -1363,7 +1355,7 @@ mod tests {
             ),
             format!(
                 "a **bold** and *italic* and ~~gone~~ and <font \
-                 color=\"{}\">` code `</font>",
+                 color=\"{}\">code</font>",
                 PALETTE.inline_code
             )
         );
@@ -1386,6 +1378,24 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn inline_code_is_not_rendered_as_a_slint_code_span() {
+        // Slint draws an inline-code capsule per glyph run, so a code span
+        // containing CJK text and underscores turns into several little boxes.
+        // Inline code must stay plain colored text instead.
+        let generated =
+            styled_markdown("`灵衢_950服务器_补丁清单_SP1.xlsx`", PALETTE);
+        assert_eq!(
+            generated,
+            format!(
+                "<font color=\"{}\">灵衢\\_950服务器\\_补丁清单\\_SP1.xlsx</\
+                 font>",
+                PALETTE.inline_code
+            )
+        );
+        assert!(!generated.contains('`'));
     }
 
     #[test]
