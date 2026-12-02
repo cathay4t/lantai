@@ -265,7 +265,7 @@ fn push_block(
                 blocks.push(plain_block(&alt));
                 return;
             }
-            blocks.push(rich_block(KIND_PARAGRAPH, 0, src, false, palette));
+            push_rich_lines(blocks, KIND_PARAGRAPH, 0, src, false, palette);
         }
         Pending::Heading(level) => {
             blocks.push(rich_block(
@@ -384,6 +384,24 @@ fn rich_block(
         has_image: false,
         table: Default::default(),
         highlights: Default::default(),
+    }
+}
+
+/// Pushes one block per explicit line in a rich-text source.
+///
+/// Slint's `StyledText` has no `line-height-factor`, so lines inside one
+/// styled block always use the font's natural spacing. Splitting explicit
+/// lines lets the viewer's line-spacing setting control their distance.
+fn push_rich_lines(
+    blocks: &mut Vec<Block>,
+    kind: i32,
+    level: i32,
+    src: &str,
+    bold: bool,
+    palette: MarkdownPalette,
+) {
+    for line in src.lines().filter(|line| !line.trim().is_empty()) {
+        blocks.push(rich_block(kind, level, line, bold, palette));
     }
 }
 
@@ -905,9 +923,9 @@ fn code_block(
     }
 }
 
-/// Splits a list into blocks, lifting any code blocks nested in its items out
-/// into their own code blocks. Code inside a list item cannot survive being
-/// flattened into the list's styled text.
+/// Splits a list into line blocks, lifting any code blocks nested in its items
+/// out into their own code blocks. Code inside a list item cannot survive
+/// being flattened into the list's styled text.
 fn push_list_blocks(
     blocks: &mut Vec<Block>,
     src: &str,
@@ -917,13 +935,13 @@ fn push_list_blocks(
 ) {
     let code_blocks = nested_code_blocks(src);
     if code_blocks.is_empty() {
-        blocks.push(rich_block(KIND_LIST, 0, src, false, palette));
+        push_rich_lines(blocks, KIND_LIST, 0, src, false, palette);
         return;
     }
 
     let items = top_level_items(src);
     let Some(first) = items.first() else {
-        blocks.push(rich_block(KIND_LIST, 0, src, false, palette));
+        push_rich_lines(blocks, KIND_LIST, 0, src, false, palette);
         return;
     };
 
@@ -939,18 +957,17 @@ fn push_list_blocks(
             continue;
         }
 
-        // Keep the complete items before this one together so their list
-        // spacing is unchanged.
+        // Emit any complete items before this one before lifting its code.
         let before = src[group_start..item.start].trim_end();
         if !before.is_empty() {
-            blocks.push(rich_block(KIND_LIST, 0, before, false, palette));
+            push_rich_lines(blocks, KIND_LIST, 0, before, false, palette);
         }
 
         let mut cursor = item.start;
         for (range, info, code) in nested {
             let before = src[cursor..range.start].trim_end();
             if !before.trim().is_empty() {
-                blocks.push(rich_block(KIND_LIST, 0, before, false, palette));
+                push_rich_lines(blocks, KIND_LIST, 0, before, false, palette);
             }
             let lang = info.split_whitespace().next().unwrap_or("");
             blocks.push(code_block(code, lang, syntaxes, theme));
@@ -958,14 +975,14 @@ fn push_list_blocks(
         }
         let after = src[cursor..item.end].trim_start_matches('\n');
         if !after.trim().is_empty() {
-            blocks.push(rich_block(KIND_LIST, 0, after, false, palette));
+            push_rich_lines(blocks, KIND_LIST, 0, after, false, palette);
         }
         group_start = item.end;
     }
 
     let tail = src[group_start..].trim_end_matches('\n');
     if !tail.trim().is_empty() {
-        blocks.push(rich_block(KIND_LIST, 0, tail, false, palette));
+        push_rich_lines(blocks, KIND_LIST, 0, tail, false, palette);
     }
 }
 
@@ -1283,6 +1300,23 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "one");
         assert_eq!(blocks[1].text, "two");
+    }
+
+    #[test]
+    fn explicit_lines_become_separate_blocks() {
+        let blocks =
+            blocks_from_markdown("line one  \nline two", Path::new("."));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "line one");
+        assert_eq!(blocks[1].text, "line two");
+    }
+
+    #[test]
+    fn list_items_become_separate_blocks() {
+        let blocks = blocks_from_markdown("- one\n- two", Path::new("."));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "• one");
+        assert_eq!(blocks[1].text, "• two");
     }
 
     #[test]

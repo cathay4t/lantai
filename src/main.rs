@@ -155,9 +155,8 @@ fn load(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// GTK's default interface font size in points, used when the desktop
-/// settings cannot be read.
-const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
+/// Default interface font size in points, equivalent to 20 pixels.
+const DEFAULT_FONT_SIZE_PT: f32 = 15.0;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -165,6 +164,8 @@ struct Settings {
     accent: [u8; 3],
     /// Interface font size in points.
     font_size: f32,
+    /// Vertical spacing between document blocks in pixels.
+    line_spacing: f32,
     /// Text color override; `None` uses the default text color.
     text_color: Option<[u8; 3]>,
     /// Background color override; `None` uses black.
@@ -175,7 +176,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             accent: [79, 123, 208],
-            font_size: desktop_font_size_pt(),
+            font_size: DEFAULT_FONT_SIZE_PT,
+            line_spacing: 10.0,
             text_color: None,
             background: None,
         }
@@ -222,6 +224,7 @@ impl Settings {
                 channel(ui.get_accent_b()),
             ],
             font_size: ui.get_font_size() * 3.0 / 4.0,
+            line_spacing: ui.get_line_spacing(),
             text_color: ui.get_custom_fg().then(|| {
                 [
                     channel(ui.get_fg_r()),
@@ -252,38 +255,6 @@ fn config_path() -> Option<PathBuf> {
             env::var_os("HOME").map(|home| Path::new(&home).join(".config"))
         })?;
     Some(base.join("lantai.yml"))
-}
-
-/// Wayland has no protocol for text scaling or font DPI: every toolkit reads
-/// its desktop's settings itself. Match the configured interface font so text
-/// comes out roughly the same size as in GTK/Qt apps.
-fn desktop_font_size_pt() -> f32 {
-    let size = gsettings_get("org.gnome.desktop.interface", "font-name")
-        .and_then(|name| parse_font_size(&name))
-        .unwrap_or(DEFAULT_FONT_SIZE_PT);
-    let scaling =
-        gsettings_get("org.gnome.desktop.interface", "text-scaling-factor")
-            .and_then(|value| value.parse::<f32>().ok())
-            .filter(|scaling| *scaling > 0.0)
-            .unwrap_or(1.0);
-    size * scaling
-}
-
-/// Extracts the point size from a font description like `Noto Sans 11`.
-fn parse_font_size(font_name: &str) -> Option<f32> {
-    font_name.split_whitespace().last()?.parse().ok()
-}
-
-fn gsettings_get(schema: &str, key: &str) -> Option<String> {
-    let output = std::process::Command::new("gsettings")
-        .args(["get", schema, key])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8(output.stdout).ok()?;
-    Some(value.trim().trim_matches('\'').to_owned())
 }
 
 struct Viewer {
@@ -324,6 +295,7 @@ impl Viewer {
     fn apply_to_ui(&self, ui: &AppWindow) {
         let settings = &self.settings;
         ui.set_font_size(settings.font_size * 4.0 / 3.0);
+        ui.set_line_spacing(settings.line_spacing);
 
         let accent = settings.accent;
         ui.set_accent_r(f32::from(accent[0]));
@@ -503,13 +475,14 @@ fn find_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, find_all_case_insensitive, parse_font_size};
+    use super::{Settings, find_all_case_insensitive};
 
     #[test]
     fn settings_round_trip() {
         let settings = Settings {
             accent: [12, 34, 56],
             font_size: 13.5,
+            line_spacing: 24.0,
             text_color: Some([80, 220, 100]),
             background: Some([10, 20, 30]),
         };
@@ -517,6 +490,7 @@ mod tests {
         let parsed: Settings = rmsd_yaml::from_str(&text).unwrap();
         assert_eq!(parsed.accent, [12, 34, 56]);
         assert_eq!(parsed.font_size, 13.5);
+        assert_eq!(parsed.line_spacing, 24.0);
         assert_eq!(parsed.text_color, Some([80, 220, 100]));
         assert_eq!(parsed.background, Some([10, 20, 30]));
     }
@@ -525,15 +499,16 @@ mod tests {
     fn partial_settings_use_defaults() {
         let parsed: Settings = rmsd_yaml::from_str("font_size: 20\n").unwrap();
         assert_eq!(parsed.font_size, 20.0);
+        assert_eq!(parsed.line_spacing, 10.0);
         assert_eq!(parsed.text_color, None);
         assert_eq!(parsed.background, None);
     }
 
     #[test]
-    fn parses_font_size_from_font_name() {
-        assert_eq!(parse_font_size("Adwaita Sans 11"), Some(11.0));
-        assert_eq!(parse_font_size("Noto Sans CJK SC 10.5"), Some(10.5));
-        assert_eq!(parse_font_size("Sans"), None);
+    fn defaults_use_20px_font_and_10px_line_spacing() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.font_size * 4.0 / 3.0, 20.0);
+        assert_eq!(defaults.line_spacing, 10.0);
     }
 
     #[test]

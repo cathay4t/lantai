@@ -198,7 +198,8 @@ export component AppWindow inherits Window {
     in property <[Block]> blocks;
     in property <string> doc-title: "lantai";
 
-    in-out property <length> font-size: 19px;
+    in-out property <length> font-size: 20px;
+    in-out property <length> line-spacing: 10px;
     // Slint treats this as a family *name*, not a CSS generic keyword, so the
     // concrete monospace family is resolved at startup (see `monospace_family`).
     in-out property <string> mono-family: "monospace";
@@ -254,6 +255,9 @@ export component AppWindow inherits Window {
         refresh-block-positions();
     }
     changed font-size => {
+        refresh-block-positions();
+    }
+    changed line-spacing => {
         refresh-block-positions();
     }
 
@@ -429,7 +433,7 @@ export component AppWindow inherits Window {
                 width: root.width;
                 alignment: start;
                 padding: 18px;
-                spacing: 10px;
+                spacing: root.line-spacing;
 
                 for block[index] in blocks: VerticalLayout {
                     alignment: start;
@@ -754,6 +758,20 @@ export component AppWindow inherits Window {
                 maximum: 48;
                 changed => {
                     root.font-size = self.value * 1px;
+                    root.settings-changed();
+                }
+            }
+
+            Text {
+                text: "Line spacing: " + round(root.line-spacing / 1px) + " px";
+                color: root.fg;
+            }
+            Slider {
+                value: root.line-spacing / 1px;
+                minimum: 0;
+                maximum: 64;
+                changed => {
+                    root.line-spacing = self.value * 1px;
                     root.settings-changed();
                 }
             }
