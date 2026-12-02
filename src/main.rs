@@ -2,11 +2,13 @@ mod markdown;
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
+use arboard::Clipboard;
 use serde::{Deserialize, Serialize};
 use slint::{Model, ModelRc, VecModel};
 
@@ -24,6 +26,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let settings = Settings::load();
     let viewer = Rc::new(RefCell::new(Viewer::new(path, settings)));
     let block_positions = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let selection = Rc::new(RefCell::new(SelectionState::default()));
+    let clipboard = Rc::new(RefCell::new(None::<Clipboard>));
 
     {
         let mut viewer = viewer.borrow_mut();
@@ -45,21 +49,81 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     let state = Rc::clone(&viewer);
+    let selection_state = Rc::clone(&selection);
     ui.on_reload_requested(move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
         state.borrow_mut().reload(&ui);
+        selection_state.borrow_mut().clear();
+        ui.set_selection_rects(ModelRc::new(VecModel::from(Vec::<
+            SelectionRect,
+        >::new())));
     });
 
     let state = Rc::clone(&block_positions);
-    ui.on_block_positioned(move |index, y| {
+    let selection_state = Rc::clone(&selection);
+    ui.on_block_positioned(move |index, x, y, _width, _height| {
         let index = index.max(0) as usize;
         let mut positions = state.borrow_mut();
         if positions.len() <= index {
             positions.resize(index + 1, 0.0);
         }
         positions[index] = y;
+        selection_state
+            .borrow_mut()
+            .set_block(index, BlockGeometry { x, y });
+    });
+
+    let weak = ui.as_weak();
+    let state = Rc::clone(&selection);
+    ui.on_text_run_laid_out(move |layout| {
+        let mut selection = state.borrow_mut();
+        selection.set_run(layout);
+        if selection.anchor.is_some()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_selection_rects(ModelRc::new(VecModel::from(
+                selection.selection_rects(),
+            )));
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = Rc::clone(&selection);
+    let selection_clipboard = Rc::clone(&clipboard);
+    ui.on_selection_pointer(move |kind, x, y, extend| {
+        let (rects, selected) = {
+            let mut selection = state.borrow_mut();
+            match kind {
+                0 => selection.begin(x, y, extend),
+                1 => selection.drag(x, y),
+                2 => selection.finish(),
+                3 => selection.cancel(),
+                _ => {}
+            }
+            let selected = if kind == 2 {
+                selection.selected_text()
+            } else {
+                String::new()
+            };
+            (selection.selection_rects(), selected)
+        };
+        if let Some(ui) = weak.upgrade() {
+            ui.set_selection_rects(ModelRc::new(VecModel::from(rects)));
+        }
+        // On Linux the primary selection is what middle-click pastes.
+        // Keep it in sync with the mouse selection, like a normal TextInput.
+        if kind == 2 {
+            set_clipboard_text(&selection_clipboard, &selected, true);
+        }
+    });
+
+    let state = Rc::clone(&selection);
+    let copy_clipboard = Rc::clone(&clipboard);
+    ui.on_copy_requested(move || {
+        let selected = state.borrow().selected_text();
+        set_clipboard_text(&copy_clipboard, &selected, false);
     });
 
     let weak = ui.as_weak();
@@ -247,6 +311,59 @@ fn channel(value: f32) -> u8 {
     value.clamp(0.0, 255.0).round() as u8
 }
 
+fn set_clipboard_text(
+    clipboard: &Rc<RefCell<Option<Clipboard>>>,
+    text: &str,
+    primary: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let Ok(mut clipboard) = clipboard.try_borrow_mut() else {
+        return;
+    };
+    if clipboard.is_none() {
+        *clipboard = Clipboard::new().ok();
+    }
+    let Some(clipboard) = clipboard.as_mut() else {
+        return;
+    };
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "emscripten"
+        ))
+    ))]
+    let result = if primary {
+        use arboard::{LinuxClipboardKind, SetExtLinux};
+        clipboard
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text(text.to_owned())
+    } else {
+        clipboard.set_text(text.to_owned())
+    };
+
+    #[cfg(not(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "emscripten"
+        ))
+    )))]
+    let result = clipboard.set_text(text.to_owned());
+
+    if let Err(err) = result
+        && !primary
+    {
+        eprintln!("failed to copy selection: {err}");
+    }
+}
+
 fn config_path() -> Option<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -381,6 +498,418 @@ struct SearchHit {
     total: usize,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BlockGeometry {
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone)]
+struct RunLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    text: String,
+    offsets: Vec<usize>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DocPos {
+    block: usize,
+    run: i32,
+    offset: usize,
+}
+
+#[derive(Default)]
+struct SelectionState {
+    blocks: BTreeMap<usize, BlockGeometry>,
+    runs: BTreeMap<(usize, i32), RunLayout>,
+    anchor: Option<DocPos>,
+    focus: Option<DocPos>,
+    dragging: bool,
+}
+
+impl SelectionState {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn set_block(&mut self, index: usize, geometry: BlockGeometry) {
+        self.blocks.insert(index, geometry);
+    }
+
+    fn set_run(&mut self, layout: TextRunLayout) {
+        let block = layout.block.max(0) as usize;
+        let run = layout.run;
+        let xs: Vec<f32> = layout.xs.iter().collect();
+        let ys: Vec<f32> = layout.ys.iter().collect();
+        let offsets: Vec<usize> =
+            layout.offsets.iter().map(|o| o.max(0) as usize).collect();
+        if xs.len() != offsets.len() || ys.len() != offsets.len() {
+            // The timer may have restarted while a previous batch was being
+            // collected. Keep the last complete mapping instead of using a
+            // partial one.
+            return;
+        }
+        self.runs.insert(
+            (block, run),
+            RunLayout {
+                x: layout.x,
+                y: layout.y,
+                width: layout.width,
+                height: layout.height,
+                font_size: layout.font_size,
+                text: layout.text.to_string(),
+                offsets,
+                xs,
+                ys,
+            },
+        );
+    }
+
+    fn begin(&mut self, x: f32, y: f32, extend: bool) {
+        let hit = self.hit_test(x, y);
+        if extend && self.anchor.is_some() {
+            self.focus = hit;
+        } else {
+            self.anchor = hit;
+            self.focus = hit;
+        }
+        self.dragging = true;
+    }
+
+    fn drag(&mut self, x: f32, y: f32) {
+        if self.dragging {
+            self.focus = self.hit_test(x, y);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.dragging = false;
+    }
+
+    fn cancel(&mut self) {
+        self.dragging = false;
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<DocPos> {
+        let mut best: Option<(f32, DocPos)> = None;
+        for ((block, run_id), run) in &self.runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            let Some(geometry) = self.blocks.get(block) else {
+                continue;
+            };
+            let left = geometry.x + run.x;
+            let top = geometry.y + run.y;
+            let right = left + run.width.max(1.0);
+            let bottom = top + run.height.max(1.0);
+            let dx = if x < left {
+                left - x
+            } else if x > right {
+                x - right
+            } else {
+                0.0
+            };
+            let dy = if y < top {
+                top - y
+            } else if y > bottom {
+                y - bottom
+            } else {
+                0.0
+            };
+            // Prefer the closest line over the closest column. This makes a
+            // drag in the empty space to the right of a line select that line
+            // rather than a nearby table cell or block.
+            let score = dy * 1000.0 + dx;
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                let offset = offset_at(run, x - left, y - top);
+                best = Some((
+                    score,
+                    DocPos {
+                        block: *block,
+                        run: *run_id,
+                        offset,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, position)| position)
+    }
+
+    fn ordered_positions(&self) -> Option<(DocPos, DocPos)> {
+        let anchor = self.anchor?;
+        let focus = self.focus?;
+        if anchor == focus {
+            return None;
+        }
+        let order = self.run_order();
+        let a = order
+            .iter()
+            .position(|key| *key == (anchor.block, anchor.run))?;
+        let f = order
+            .iter()
+            .position(|key| *key == (focus.block, focus.run))?;
+        if (a, anchor.offset) <= (f, focus.offset) {
+            Some((anchor, focus))
+        } else {
+            Some((focus, anchor))
+        }
+    }
+
+    fn run_order(&self) -> Vec<(usize, i32)> {
+        self.runs.keys().copied().collect()
+    }
+
+    fn selected_text(&self) -> String {
+        let Some((start, end)) = self.ordered_positions() else {
+            return String::new();
+        };
+        let order = self.run_order();
+        let Some(start_rank) = order
+            .iter()
+            .position(|key| *key == (start.block, start.run))
+        else {
+            return String::new();
+        };
+        let Some(end_rank) =
+            order.iter().position(|key| *key == (end.block, end.run))
+        else {
+            return String::new();
+        };
+
+        let mut result = String::new();
+        for (rank, key) in
+            order.iter().enumerate().take(end_rank + 1).skip(start_rank)
+        {
+            let key = *key;
+            let Some(run) = self.runs.get(&key) else {
+                continue;
+            };
+            let from = if rank == start_rank { start.offset } else { 0 };
+            let to = if rank == end_rank {
+                end.offset
+            } else {
+                run.text.len()
+            };
+            let (from, to) = (from.min(run.text.len()), to.min(run.text.len()));
+            if from < to {
+                result.push_str(&run.text[from..to]);
+            }
+            if rank < end_rank {
+                let next = order[rank + 1];
+                if next.0 != key.0 || next.1 / 1000 != key.1 / 1000 {
+                    result.push('\n');
+                } else {
+                    result.push('\t');
+                }
+            }
+        }
+        result
+    }
+
+    fn selection_rects(&self) -> Vec<SelectionRect> {
+        let Some((start, end)) = self.ordered_positions() else {
+            return Vec::new();
+        };
+        let order = self.run_order();
+        let Some(start_rank) = order
+            .iter()
+            .position(|key| *key == (start.block, start.run))
+        else {
+            return Vec::new();
+        };
+        let Some(end_rank) =
+            order.iter().position(|key| *key == (end.block, end.run))
+        else {
+            return Vec::new();
+        };
+
+        let mut rects = Vec::new();
+        for (rank, key) in
+            order.iter().enumerate().take(end_rank + 1).skip(start_rank)
+        {
+            let key = *key;
+            let Some(run) = self.runs.get(&key) else {
+                continue;
+            };
+            let Some(geometry) = self.blocks.get(&key.0) else {
+                continue;
+            };
+            let from = if rank == start_rank { start.offset } else { 0 };
+            let to = if rank == end_rank {
+                end.offset
+            } else {
+                run.text.len()
+            };
+            push_run_rects(run, geometry, from, to, &mut rects);
+        }
+        rects
+    }
+}
+
+fn same_line(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.75
+}
+
+fn line_height(run: &RunLayout, line_y: f32) -> f32 {
+    run.ys
+        .iter()
+        .copied()
+        .filter(|y| *y > line_y + 0.75)
+        .reduce(f32::min)
+        .map(|next| (next - line_y).max(1.0))
+        .unwrap_or_else(|| (run.font_size * 1.35).max(1.0))
+}
+
+fn char_end_x(run: &RunLayout, index: usize, line_y: f32) -> f32 {
+    let x = run.xs[index];
+    if let Some(next_x) = run
+        .xs
+        .get(index + 1)
+        .zip(run.ys.get(index + 1))
+        .filter(|(_, next_y)| same_line(**next_y, line_y))
+        .map(|(next_x, _)| *next_x)
+    {
+        return next_x;
+    }
+    let advance = if index > 0 && same_line(run.ys[index - 1], line_y) {
+        (x - run.xs[index - 1]).abs().max(run.font_size * 0.3)
+    } else {
+        run.font_size * 0.55
+    };
+    x + advance
+}
+
+fn offset_at(run: &RunLayout, x: f32, y: f32) -> usize {
+    let count = run.offsets.len();
+    if count == 0 || run.text.is_empty() {
+        return 0;
+    }
+
+    let mut lines: Vec<(f32, Vec<usize>)> = Vec::new();
+    for (index, line_y) in run.ys.iter().copied().take(count).enumerate() {
+        if let Some((last_y, indices)) = lines.last_mut()
+            && same_line(*last_y, line_y)
+        {
+            indices.push(index);
+            continue;
+        }
+        lines.push((line_y, vec![index]));
+    }
+    if lines.is_empty() {
+        return 0;
+    }
+
+    let mut best_line = 0;
+    let mut best_distance = f32::INFINITY;
+    for (line_index, (line_y, _)) in lines.iter().enumerate() {
+        let height = line_height(run, *line_y);
+        let distance = if y < *line_y {
+            *line_y - y
+        } else if y > line_y + height {
+            y - (line_y + height)
+        } else {
+            0.0
+        };
+        if distance < best_distance {
+            best_distance = distance;
+            best_line = line_index;
+        }
+    }
+
+    let mut indices = lines[best_line].1.clone();
+    indices.sort_by(|a, b| {
+        run.xs[*a]
+            .partial_cmp(&run.xs[*b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(b))
+    });
+
+    let first = indices[0];
+    if x <= run.xs[first] {
+        return run.offsets[first];
+    }
+
+    for pair in indices.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let ax = run.xs[a];
+        let bx = run.xs[b];
+        if x < ax {
+            return run.offsets[a];
+        }
+        if x <= (ax + bx) / 2.0 {
+            return run.offsets[a];
+        }
+        if x < bx {
+            return run.offsets[b];
+        }
+    }
+
+    let last = *indices.last().expect("line has at least one point");
+    let advance = if indices.len() >= 2 {
+        let previous = indices[indices.len() - 2];
+        (run.xs[last] - run.xs[previous])
+            .abs()
+            .max(run.font_size * 0.25)
+    } else {
+        run.font_size * 0.55
+    };
+    if x <= run.xs[last] + advance / 2.0 {
+        run.offsets[last]
+    } else if last + 1 < count {
+        run.offsets[last + 1]
+    } else {
+        run.text.len()
+    }
+}
+
+fn push_run_rects(
+    run: &RunLayout,
+    geometry: &BlockGeometry,
+    from: usize,
+    to: usize,
+    rects: &mut Vec<SelectionRect>,
+) {
+    let count = run.offsets.len();
+    if from >= to || count == 0 {
+        return;
+    }
+    let mut index = run.offsets.partition_point(|offset| *offset < from);
+    while index < count && run.offsets[index] < to {
+        let line_y = run.ys[index];
+        let mut start_x = run.xs[index];
+        let mut end_x = char_end_x(run, index, line_y);
+        let mut next = index + 1;
+        while next < count
+            && run.offsets[next] < to
+            && same_line(run.ys[next], line_y)
+        {
+            end_x = char_end_x(run, next, line_y);
+            next += 1;
+        }
+        let width = (end_x - start_x).abs();
+        if width > 0.1 {
+            if end_x < start_x {
+                std::mem::swap(&mut start_x, &mut end_x);
+            }
+            rects.push(SelectionRect {
+                x: geometry.x + run.x + start_x,
+                y: geometry.y + run.y + line_y,
+                width,
+                height: line_height(run, line_y),
+            });
+        }
+        index = next;
+    }
 }
 
 /// Stores every non-focused match in its block so the UI can paint them all,

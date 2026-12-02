@@ -3,6 +3,7 @@ import { ScrollView, Slider, Button, CheckBox, LineEdit } from "std-widgets.slin
 export struct TableCell {
     text: string,
     code: bool,
+    offsets: [int],
 }
 
 export struct TableRow {
@@ -20,10 +21,35 @@ export struct Block {
     level: int,
     styled: styled-text,
     text: string,
+    offsets: [int],
     image: image,
     has-image: bool,
     table: [TableRow],
     highlights: [SearchHighlight],
+}
+
+// A run of selectable plain text laid out by a TextInput. The cursor offsets
+// and positions let the document-wide selection logic map pointer coordinates
+// back to byte offsets without knowing the font shaping rules in Slint.
+export struct TextRunLayout {
+    block: int,
+    run: int,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    font-size: length,
+    text: string,
+    offsets: [int],
+    xs: [length],
+    ys: [length],
+}
+
+export struct SelectionRect {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
 }
 
 component ColorChannels inherits VerticalLayout {
@@ -85,51 +111,215 @@ component ColorChannels inherits VerticalLayout {
     }
 }
 
-component SelectableText inherits TextInput {
+component SelectableText inherits Rectangle {
+    in property <string> text;
     in property <color> text-color: #000000;
     in property <color> selection-color: #4f7bd0;
     in property <length> text-size: 16px;
     in property <string> text-family: "";
     in property <int> weight: 400;
+    in property <TextWrap> wrap: word-wrap;
+    in property <TextVerticalAlignment> vertical-alignment: top;
     // The code block underlay renders the text; the input on top only shows
     // the selection, so its own text must stay invisible.
     in property <bool> hide-text: false;
     // Byte range [start, end] of a search match to show as a selection, or an
     // empty array when nothing should be highlighted.
     in property <[int]> highlight: [];
+    // TextInput has no API to turn a pointer position into a byte offset. It
+    // can do the inverse, though: place the cursor at a byte offset and report
+    // where that cursor lands. These properties collect that mapping for the
+    // document-wide selection logic in Rust.
+    in property <[int]> byte-offsets: [];
+    in property <int> block-index: -1;
+    in property <int> run-index: 0;
+    in property <Point> block-origin;
+    in property <int> measure-tick: 0;
+    in property <bool> report-layout: false;
+
+    callback text-run-laid-out(TextRunLayout);
+
+    private property <[length]> cursor-xs: [];
+    private property <[length]> cursor-ys: [];
+    private property <Point> measured-cursor;
+    private property <int> measure-index: 0;
+
+    measure-timer := Timer {
+        interval: 0ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.measure-chunk();
+        }
+    }
 
     width: 100%;
-    read-only: true;
-    single-line: false;
-    wrap: word-wrap;
-    // A viewer has nothing to type, so don't show a blinking caret.
-    text-cursor-width: 0px;
-    // FemtoVG and Skia skip drawing a TextInput entirely when its text color
-    // is fully transparent, which also drops the selection highlight. Keep a
-    // tiny amount of alpha so the selection still renders while the overlay
-    // text stays visually invisible.
-    color: hide-text ? text-color.with-alpha(0.004) : text-color;
-    selection-background-color: selection-color;
-    selection-foreground-color: hide-text ? transparent : text-color;
-    font-size: text-size;
-    font-family: text-family;
-    font-weight: weight;
+    height: input.preferred-height;
+    preferred-width: input.preferred-width;
+    preferred-height: input.preferred-height;
+    min-width: 0px;
+
+    input := TextInput {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        // Pointer handling for the whole document is done by the selection
+        // overlay. These inputs only render search highlights and measure
+        // their own text layout.
+        enabled: false;
+        read-only: true;
+        single-line: false;
+        wrap: root.wrap;
+        vertical-alignment: root.vertical-alignment;
+        min-width: 0px;
+        // A viewer has nothing to type, so don't show a blinking caret.
+        text-cursor-width: 0px;
+        // FemtoVG and Skia skip drawing a TextInput entirely when its text
+        // color is fully transparent, which also drops the selection
+        // highlight. Keep a tiny amount of alpha so the selection still
+        // renders while the overlay text stays visually invisible.
+        color: root.hide-text ? root.text-color.with-alpha(0.004) : root.text-color;
+        selection-background-color: root.selection-color;
+        selection-foreground-color: root.hide-text ? transparent : root.text-color;
+        font-size: root.text-size;
+        font-family: root.text-family;
+        font-weight: root.weight;
+
+        cursor-position-changed(position) => {
+            root.measured-cursor = position;
+        }
+    }
+
+    changed measure-tick => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed text => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed width => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed height => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed text-size => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed text-family => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
+    changed weight => {
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
+    }
 
     // Highlighting a search match reuses the text selection so only the
     // matched characters are painted, not the whole block.
     function apply-highlight() {
         if (self.highlight.length == 2 && self.highlight[1] > self.highlight[0]) {
-            self.set-selection-offsets(self.highlight[0], self.highlight[1]);
+            input.set-selection-offsets(self.highlight[0], self.highlight[1]);
         } else {
-            self.clear-selection();
+            input.clear-selection();
         }
     }
 
     init => {
         root.apply-highlight();
+        if (root.report-layout) {
+            root.schedule-measure();
+        }
     }
     changed highlight => {
         root.apply-highlight();
+    }
+
+    function schedule-measure() {
+        root.measure-index = 0;
+        root.cursor-xs = [];
+        root.cursor-ys = [];
+        measure-timer.running = true;
+    }
+
+    function measure-chunk() {
+        if (root.byte-offsets.length == 0) {
+            root.finish-measure();
+            return;
+        }
+        let start = root.measure-index;
+        let end = min(start + 64, root.byte-offsets.length);
+        root.measure-16(start);
+        root.measure-16(start + 16);
+        root.measure-16(start + 32);
+        root.measure-16(start + 48);
+        root.measure-index = end;
+        if (end < root.byte-offsets.length) {
+            measure-timer.running = true;
+        } else {
+            root.finish-measure();
+        }
+    }
+
+    function measure-one(index: int) {
+        if (index >= 0 && index < root.byte-offsets.length) {
+            let offset = root.byte-offsets[index];
+            input.set-selection-offsets(offset, offset);
+            root.cursor-xs.push(root.measured-cursor.x);
+            root.cursor-ys.push(root.measured-cursor.y);
+        }
+    }
+
+    // Slint functions have no loop statement. Measure a fixed-size batch per
+    // timer tick so large code blocks do not block the UI thread.
+    function measure-16(start: int) {
+        root.measure-one(start);
+        root.measure-one(start + 1);
+        root.measure-one(start + 2);
+        root.measure-one(start + 3);
+        root.measure-one(start + 4);
+        root.measure-one(start + 5);
+        root.measure-one(start + 6);
+        root.measure-one(start + 7);
+        root.measure-one(start + 8);
+        root.measure-one(start + 9);
+        root.measure-one(start + 10);
+        root.measure-one(start + 11);
+        root.measure-one(start + 12);
+        root.measure-one(start + 13);
+        root.measure-one(start + 14);
+        root.measure-one(start + 15);
+    }
+
+    function finish-measure() {
+        // Measuring moved the cursor; put the search highlight back.
+        root.apply-highlight();
+        root.text-run-laid-out({
+            block: root.block-index,
+            run: root.run-index,
+            x: input.absolute-position.x - root.block-origin.x,
+            y: input.absolute-position.y - root.block-origin.y,
+            width: input.width,
+            height: input.height,
+            font-size: root.text-size,
+            text: root.text,
+            offsets: root.byte-offsets,
+            xs: root.cursor-xs,
+            ys: root.cursor-ys,
+        });
     }
 }
 
@@ -138,6 +328,7 @@ component SelectableText inherits TextInput {
 component RichText inherits Rectangle {
     in property <string> plain;
     in property <styled-text> styled;
+    in property <[int]> offsets: [];
     in property <color> text-color: #000000;
     in property <color> link-color: #4f7bd0;
     in property <color> selection-color: #4f7bd0;
@@ -146,6 +337,11 @@ component RichText inherits Rectangle {
     in property <int> weight: 400;
     in property <[int]> highlight: [];
     in property <[SearchHighlight]> other-highlights: [];
+    in property <int> block-index: -1;
+    in property <Point> block-origin;
+    in property <int> measure-tick: 0;
+
+    callback text-run-laid-out(TextRunLayout);
 
     width: 100%;
     height: rich.preferred-height;
@@ -169,7 +365,6 @@ component RichText inherits Rectangle {
         height: parent.height;
         text: root.plain;
         hide-text: true;
-        enabled: false;
         text-color: root.text-color;
         selection-color: root.selection-color.with-alpha(0.18);
         text-size: root.text-size;
@@ -191,6 +386,15 @@ component RichText inherits Rectangle {
         text-family: root.text-family;
         weight: root.weight;
         highlight: root.highlight;
+        byte-offsets: root.offsets;
+        block-index: root.block-index;
+        run-index: 0;
+        block-origin: root.block-origin;
+        measure-tick: root.measure-tick;
+        report-layout: true;
+        text-run-laid-out(layout) => {
+            root.text-run-laid-out(layout);
+        }
     }
 }
 
@@ -226,6 +430,7 @@ export component AppWindow inherits Window {
     // Last committed search, used by n/N even after the search box closes.
     in-out property <string> last-search-query: "";
     in-out property <int> measure-tick: 0;
+    in-out property <[SelectionRect]> selection-rects: [];
 
     property <length> line-step: root.font-size * 1.5;
 
@@ -329,7 +534,11 @@ export component AppWindow inherits Window {
     callback open-link(string);
     callback quit-requested;
     callback search-requested(string, bool);
-    callback block-positioned(int, length);
+    callback block-positioned(int, length, length, length, length);
+    callback text-run-laid-out(TextRunLayout);
+    // kind: 0 = press, 1 = drag, 2 = release, 3 = cancel.
+    callback selection-pointer(int, length, length, bool);
+    callback copy-requested;
 
     property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : #60ff00;
     property <color> bg: custom-bg ? rgb(bg-r, bg-g, bg-b) : #000000;
@@ -366,6 +575,10 @@ export component AppWindow inherits Window {
             } else if (event.modifiers.control && event.text == "u") {
                 pending-g = false;
                 root.scroll-half-page-up();
+                accept
+            } else if (event.modifiers.control && (event.text == "c" || event.text == "C")) {
+                pending-g = false;
+                root.copy-requested();
                 accept
             } else if (event.text == "q") {
                 pending-g = false;
@@ -437,17 +650,19 @@ export component AppWindow inherits Window {
 
                 for block[index] in blocks: VerticalLayout {
                     alignment: start;
+                    property <Point> origin: self.absolute-position;
                     // Layout geometry changes don't emit change notifications,
                     // so sample each block's position whenever the root asks
                     // for a fresh measurement (after load, resize, font change).
                     property <int> measure: root.measure-tick;
                     changed measure => {
-                        root.block-positioned(index, self.y);
+                        root.block-positioned(index, self.x, self.y, self.width, self.height);
                     }
 
                     if block.kind == 1: RichText {
                         plain: block.text;
                         styled: block.styled;
+                        offsets: block.offsets;
                         text-color: root.fg;
                         link-color: root.accent;
                         selection-color: root.selection;
@@ -455,6 +670,12 @@ export component AppWindow inherits Window {
                         weight: 700;
                         highlight: index == root.search-match ? root.search-highlight-range : [];
                         other-highlights: block.highlights;
+                        block-index: index;
+                        block-origin: origin;
+                        measure-tick: root.measure-tick;
+                        text-run-laid-out(layout) => {
+                            root.text-run-laid-out(layout);
+                        }
                     }
                     if block.kind == 2: Rectangle {
                         background: root.code-bg;
@@ -482,7 +703,6 @@ export component AppWindow inherits Window {
                                     height: parent.height;
                                     text: block.text;
                                     hide-text: true;
-                                    enabled: false;
                                     selection-color: root.selection.with-alpha(0.18);
                                     text-size: root.font-size * 0.92;
                                     text-family: root.mono-family;
@@ -499,6 +719,15 @@ export component AppWindow inherits Window {
                                     text-size: root.font-size * 0.92;
                                     text-family: root.mono-family;
                                     highlight: index == root.search-match ? root.search-highlight-range : [];
+                                    byte-offsets: block.offsets;
+                                    block-index: index;
+                                    run-index: 0;
+                                    block-origin: origin;
+                                    measure-tick: root.measure-tick;
+                                    report-layout: true;
+                                    text-run-laid-out(layout) => {
+                                        root.text-run-laid-out(layout);
+                                    }
                                 }
                             }
                         }
@@ -506,12 +735,19 @@ export component AppWindow inherits Window {
                     if block.kind == 3: RichText {
                         plain: block.text;
                         styled: block.styled;
+                        offsets: block.offsets;
                         text-color: root.fg;
                         link-color: root.accent;
                         selection-color: root.selection;
                         text-size: root.font-size;
                         highlight: index == root.search-match ? root.search-highlight-range : [];
                         other-highlights: block.highlights;
+                        block-index: index;
+                        block-origin: origin;
+                        measure-tick: root.measure-tick;
+                        text-run-laid-out(layout) => {
+                            root.text-run-laid-out(layout);
+                        }
                     }
                     if block.kind == 4: Rectangle {
                         background: transparent;
@@ -526,12 +762,19 @@ export component AppWindow inherits Window {
                                 width: parent.width - 13px;
                                 plain: block.text;
                                 styled: block.styled;
+                                offsets: block.offsets;
                                 text-color: root.fg.mix(root.bg, 0.3);
                                 link-color: root.accent;
                                 selection-color: root.selection;
                                 text-size: root.font-size;
                                 highlight: index == root.search-match ? root.search-highlight-range : [];
                                 other-highlights: block.highlights;
+                                block-index: index;
+                                block-origin: origin;
+                                measure-tick: root.measure-tick;
+                                text-run-laid-out(layout) => {
+                                    root.text-run-laid-out(layout);
+                                }
                             }
                         }
                     }
@@ -558,12 +801,19 @@ export component AppWindow inherits Window {
                                 RichText {
                                     plain: block.text;
                                     styled: block.styled;
+                                    offsets: block.offsets;
                                     text-color: root.fg;
                                     link-color: root.accent;
                                     selection-color: root.selection;
                                     text-size: root.font-size;
                                     highlight: index == root.search-match ? root.search-highlight-range : [];
                                     other-highlights: block.highlights;
+                                    block-index: index;
+                                    block-origin: origin;
+                                    measure-tick: root.measure-tick;
+                                    text-run-laid-out(layout) => {
+                                        root.text-run-laid-out(layout);
+                                    }
                                 }
                             }
                         }
@@ -582,8 +832,8 @@ export component AppWindow inherits Window {
                             alignment: start;
                             GridLayout {
                                 spacing: 1px;
-                                for row in block.table: Row {
-                                    for cell in row.cells: Rectangle {
+                                for row[row-index] in block.table: Row {
+                                    for cell[cell-index] in row.cells: Rectangle {
                                         background: row.header ? root.code-bg : root.bg;
                                         HorizontalLayout {
                                             padding-left: 8px;
@@ -603,6 +853,15 @@ export component AppWindow inherits Window {
                                                 wrap: word-wrap;
                                                 vertical-alignment: center;
                                                 min-width: 0px;
+                                                byte-offsets: cell.offsets;
+                                                block-index: index;
+                                                run-index: row-index * 1000 + cell-index;
+                                                block-origin: origin;
+                                                measure-tick: root.measure-tick;
+                                                report-layout: true;
+                                                text-run-laid-out(layout) => {
+                                                    root.text-run-laid-out(layout);
+                                                }
                                             }
                                         }
                                     }
@@ -618,23 +877,84 @@ export component AppWindow inherits Window {
                     if block.kind == 9: RichText {
                         plain: block.text;
                         styled: block.styled;
+                        offsets: block.offsets;
                         text-color: root.fg.mix(root.bg, 0.35);
                         link-color: root.accent;
                         selection-color: root.selection;
                         text-size: root.font-size * 0.92;
                         highlight: index == root.search-match ? root.search-highlight-range : [];
                         other-highlights: block.highlights;
+                        block-index: index;
+                        block-origin: origin;
+                        measure-tick: root.measure-tick;
+                        text-run-laid-out(layout) => {
+                            root.text-run-laid-out(layout);
+                        }
                     }
                     if block.kind == 0: RichText {
                         plain: block.text;
                         styled: block.styled;
+                        offsets: block.offsets;
                         text-color: root.fg;
                         link-color: root.accent;
                         selection-color: root.selection;
                         text-size: root.font-size;
                         highlight: index == root.search-match ? root.search-highlight-range : [];
                         other-highlights: block.highlights;
+                        block-index: index;
+                        block-origin: origin;
+                        measure-tick: root.measure-tick;
+                        text-run-laid-out(layout) => {
+                            root.text-run-laid-out(layout);
+                        }
                     }
+                }
+            }
+        }
+
+        // Document-wide text selection. The TextInputs in the scroll view only
+        // render search highlights; this overlay owns pointer selection so a
+        // drag can continue across blocks, headings and list items.
+        selection-overlay := Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            clip: true;
+
+            for rect in root.selection-rects: Rectangle {
+                x: rect.x;
+                y: rect.y + scroll.content-y;
+                width: rect.width;
+                height: rect.height;
+                background: root.selection;
+            }
+
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                mouse-cursor: MouseCursor.text;
+
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        keys.focus();
+                        root.selection-pointer(0, self.mouse-x, self.mouse-y - scroll.content-y, event.modifiers.shift);
+                    } else if (event.kind == PointerEventKind.move && self.pressed) {
+                        root.selection-pointer(1, self.mouse-x, self.mouse-y - scroll.content-y, false);
+                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                        root.selection-pointer(2, self.mouse-x, self.mouse-y - scroll.content-y, false);
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        root.selection-pointer(3, self.mouse-x, self.mouse-y - scroll.content-y, false);
+                    }
+                }
+
+                scroll-event(event) => {
+                    scroll.content-y = clamp(
+                        scroll.content-y + event.delta-y,
+                        -max-scroll(),
+                        0px
+                    );
+                    accept
                 }
             }
         }

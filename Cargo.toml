@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 pulldown-cmark = "0.13.4"
 rmsd_yaml = "0.2.0"
 serde = { version = "1.0.229", features = ["derive"] }

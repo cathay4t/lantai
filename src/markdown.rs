@@ -58,11 +58,24 @@ pub fn plain_block(text: &str) -> Block {
         level: 0,
         styled: StyledText::from_plain_text(text),
         text: text.into(),
+        offsets: byte_offsets(text),
         image: Image::default(),
         has_image: false,
         table: Default::default(),
         highlights: Default::default(),
     }
+}
+
+/// Byte offsets for every character boundary, including the end of the text.
+/// Slint's TextInput selection API takes UTF-8 byte offsets, while Slint
+/// strings only expose a character count.
+fn byte_offsets(text: &str) -> ModelRc<i32> {
+    ModelRc::new(VecModel::from(
+        text.char_indices()
+            .map(|(offset, _)| offset as i32)
+            .chain(std::iter::once(text.len() as i32))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Converts markdown into renderable blocks, resolving relative image paths
@@ -255,6 +268,7 @@ fn push_block(
                         level: 0,
                         styled: StyledText::default(),
                         text: alt.into(),
+                        offsets: Default::default(),
                         image,
                         has_image: true,
                         table: Default::default(),
@@ -298,11 +312,13 @@ fn push_block(
             let marker = superscript(&name);
             let plain = format!("{marker} {body}");
             let styled_source = format!("**{marker}** {styled_body}");
+            let offsets = byte_offsets(&plain);
             blocks.push(Block {
                 kind: KIND_FOOTNOTE,
                 level: 0,
                 styled: styled_or_plain(&styled_source, &plain),
                 text: plain.into(),
+                offsets,
                 image: Image::default(),
                 has_image: false,
                 table: Default::default(),
@@ -320,6 +336,7 @@ fn push_block(
                         cells
                             .into_iter()
                             .map(|cell| TableCell {
+                                offsets: byte_offsets(&cell.text),
                                 text: cell.text.into(),
                                 code: cell.code,
                             })
@@ -332,6 +349,7 @@ fn push_block(
                 level: 0,
                 styled: StyledText::default(),
                 text: table.into(),
+                offsets: Default::default(),
                 image: Image::default(),
                 has_image: false,
                 table: ModelRc::new(VecModel::from(rows)),
@@ -349,11 +367,13 @@ fn push_block(
 }
 
 fn text_block(kind: i32, level: i32, text: String) -> Block {
+    let offsets = byte_offsets(&text);
     Block {
         kind,
         level,
         styled: StyledText::default(),
         text: text.into(),
+        offsets,
         image: Image::default(),
         has_image: false,
         table: Default::default(),
@@ -375,11 +395,13 @@ fn rich_block(
     if bold && !styled_source.trim().is_empty() {
         styled_source = format!("**{}**", styled_source.trim());
     }
+    let offsets = byte_offsets(&plain);
     Block {
         kind,
         level,
         styled: styled_or_plain(&styled_source, &plain),
         text: plain.into(),
+        offsets,
         image: Image::default(),
         has_image: false,
         table: Default::default(),
@@ -908,6 +930,7 @@ fn code_block(
         level: 0,
         styled: highlight_code(code, lang, syntaxes, theme),
         text: code.into(),
+        offsets: byte_offsets(code),
         image: Image::default(),
         has_image: false,
         table: Default::default(),
