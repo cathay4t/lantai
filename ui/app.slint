@@ -202,7 +202,6 @@ export component AppWindow inherits Window {
     // Slint treats this as a family *name*, not a CSS generic keyword, so the
     // concrete monospace family is resolved at startup (see `monospace_family`).
     in-out property <string> mono-family: "monospace";
-    in-out property <bool> dark: true;
     in-out property <bool> custom-fg: false;
     in-out property <bool> custom-bg: false;
     in-out property <float> fg-r: 96;
@@ -328,16 +327,16 @@ export component AppWindow inherits Window {
     callback search-requested(string, bool);
     callback block-positioned(int, length);
 
-    property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : (dark ? #60ff00 : #000000);
-    property <color> bg: custom-bg ? rgb(bg-r, bg-g, bg-b) : (dark ? #000000 : #ffffff);
+    property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : #60ff00;
+    property <color> bg: custom-bg ? rgb(bg-r, bg-g, bg-b) : #000000;
     property <color> accent: rgb(accent-r, accent-g, accent-b);
     // Must match MarkdownPalette::inline_code in src/markdown.rs.
     property <color> inline-code-color: #ffd75f;
     property <color> selection: accent.with-alpha(0.4);
     // Mixing a little foreground into the background keeps the block visible
     // even when the background is pure black, where `brighter()` is a no-op.
-    property <color> code-bg: fg.mix(bg, dark ? 0.10 : 0.06);
-    property <color> panel-bg: dark ? #1e1e1e : #f2f2f2;
+    property <color> code-bg: fg.mix(bg, 0.10);
+    property <color> panel-bg: #1e1e1e;
     property <color> border: fg.mix(bg, 0.75);
 
     title: doc-title;
@@ -759,30 +758,8 @@ export component AppWindow inherits Window {
                 }
             }
 
-            Text {
-                text: "Theme";
-                color: root.fg;
-            }
             HorizontalLayout {
                 spacing: 6px;
-                Button {
-                    text: "Dark";
-                    checkable: true;
-                    checked: root.dark;
-                    clicked => {
-                        root.dark = true;
-                        root.settings-changed();
-                    }
-                }
-                Button {
-                    text: "Light";
-                    checkable: true;
-                    checked: !root.dark;
-                    clicked => {
-                        root.dark = false;
-                        root.settings-changed();
-                    }
-                }
                 Rectangle {
                     horizontal-stretch: 1;
                 }

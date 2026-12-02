@@ -66,19 +66,15 @@ pub fn plain_block(text: &str) -> Block {
 }
 
 /// Converts markdown into renderable blocks, resolving relative image paths
-/// against `base_dir` and highlighting code with a theme matching `dark`.
+/// against `base_dir` and highlighting code with the dark theme.
 ///
 /// Slint renders every newline in a markdown string as a paragraph break, so
 /// soft line breaks are joined with spaces here, the way CommonMark renders
 /// them. Blank lines still separate paragraphs and hard breaks still break
 /// the line.
-pub fn blocks_from_markdown(
-    text: &str,
-    base_dir: &Path,
-    dark: bool,
-) -> Vec<Block> {
+pub fn blocks_from_markdown(text: &str, base_dir: &Path) -> Vec<Block> {
     let syntaxes = syntaxes();
-    let theme = theme_for(dark, themes());
+    let theme = dark_theme();
     let palette = PALETTE;
 
     // Footnotes are defined in a separate block, so re-parsing a block on its
@@ -1038,24 +1034,13 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn themes() -> &'static ThemeSet {
+fn dark_theme() -> &'static Theme {
     static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    THEMES.get_or_init(ThemeSet::load_defaults)
-}
-
-fn theme_for(dark: bool, themes: &ThemeSet) -> &Theme {
-    let name = if dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    };
-    themes.themes.get(name).unwrap_or_else(|| {
-        themes
-            .themes
-            .values()
-            .next()
-            .expect("syntect ships with default themes")
-    })
+    THEMES
+        .get_or_init(ThemeSet::load_defaults)
+        .themes
+        .get("base16-ocean.dark")
+        .expect("syntect ships with the base16-ocean.dark theme")
 }
 
 fn highlight_code(
@@ -1286,7 +1271,7 @@ mod tests {
 
     #[test]
     fn paragraphs_render_soft_breaks_as_spaces() {
-        let blocks = blocks_from_markdown("hello\nworld", Path::new("."), true);
+        let blocks = blocks_from_markdown("hello\nworld", Path::new("."));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, KIND_PARAGRAPH);
         assert_eq!(blocks[0].text, "hello world");
@@ -1294,7 +1279,7 @@ mod tests {
 
     #[test]
     fn blank_lines_still_separate_blocks() {
-        let blocks = blocks_from_markdown("one\n\ntwo", Path::new("."), true);
+        let blocks = blocks_from_markdown("one\n\ntwo", Path::new("."));
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "one");
         assert_eq!(blocks[1].text, "two");
@@ -1327,11 +1312,8 @@ mod tests {
 
     #[test]
     fn code_blocks_keep_their_source_for_copying() {
-        let blocks = blocks_from_markdown(
-            "```rust\nlet a = 1;\n```",
-            Path::new("."),
-            true,
-        );
+        let blocks =
+            blocks_from_markdown("```rust\nlet a = 1;\n```", Path::new("."));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, KIND_CODE);
         assert_eq!(blocks[0].text, "let a = 1;\n");
@@ -1438,7 +1420,7 @@ mod tests {
     #[test]
     fn headings_keep_inline_styles_and_drop_markers() {
         let blocks =
-            blocks_from_markdown("# A *Helpful* Heading", Path::new("."), true);
+            blocks_from_markdown("# A *Helpful* Heading", Path::new("."));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, KIND_HEADING);
         assert_eq!(blocks[0].level, 1);
@@ -1473,7 +1455,6 @@ mod tests {
         let blocks = blocks_from_markdown(
             "> [!WARNING]\n> This is *urgent*.",
             Path::new("."),
-            true,
         );
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, KIND_ALERT);
@@ -1484,11 +1465,8 @@ mod tests {
 
     #[test]
     fn alert_bodies_keep_their_block_content() {
-        let blocks = blocks_from_markdown(
-            "> [!TIP]\n> - one\n> - two",
-            Path::new("."),
-            true,
-        );
+        let blocks =
+            blocks_from_markdown("> [!TIP]\n> - one\n> - two", Path::new("."));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, KIND_ALERT);
         assert_eq!(blocks[0].level, 2);
@@ -1501,7 +1479,6 @@ mod tests {
         let blocks = blocks_from_markdown(
             "Here is a footnote[^1].\n\n[^1]: My reference.",
             Path::new("."),
-            true,
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Here is a footnote¹.");
@@ -1515,7 +1492,6 @@ mod tests {
         let blocks = blocks_from_markdown(
             "[^1]: Defined first.\n\nBody[^1].\n\nLast paragraph.",
             Path::new("."),
-            true,
         );
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[2].kind, KIND_FOOTNOTE);
@@ -1527,7 +1503,6 @@ mod tests {
         let blocks = blocks_from_markdown(
             "before\n\n<!-- hidden -->\n\nafter",
             Path::new("."),
-            true,
         );
         assert_eq!(
             blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
@@ -1556,7 +1531,7 @@ mod debug_tests {
         let home = std::env::var("HOME").unwrap();
         let md = std::fs::read_to_string(format!("{home}/linqu_backport.md"))
             .unwrap();
-        let blocks = blocks_from_markdown(&md, Path::new("."), true);
+        let blocks = blocks_from_markdown(&md, Path::new("."));
         let mut tables = 0;
         for b in &blocks {
             if b.kind == 6 {
@@ -1584,7 +1559,7 @@ mod debug_tests {
         let home = std::env::var("HOME").unwrap();
         let md = std::fs::read_to_string(format!("{home}/linqu_backport.md"))
             .unwrap();
-        let blocks = blocks_from_markdown(&md, Path::new("."), true);
+        let blocks = blocks_from_markdown(&md, Path::new("."));
         for (i, b) in blocks.iter().enumerate() {
             let head: String = b.text.chars().take(70).collect();
             println!("{i:3} kind={} {:?}", b.kind, head.replace('\n', "\\n"));
@@ -1596,7 +1571,6 @@ mod debug_tests {
         let blocks = blocks_from_markdown(
             "3. Fill x\n   ```c\n   int f();\n   ```\n   after\n4. next\n",
             Path::new("."),
-            true,
         );
         let kinds: Vec<_> = blocks.iter().map(|block| block.kind).collect();
         assert_eq!(kinds, [KIND_LIST, KIND_CODE, KIND_LIST, KIND_LIST]);
@@ -1618,7 +1592,7 @@ mod debug_tests {
 
 - after
 ";
-        let blocks = blocks_from_markdown(md, Path::new("."), true);
+        let blocks = blocks_from_markdown(md, Path::new("."));
         for b in &blocks {
             println!("kind={} text={:?}", b.kind, b.text);
         }

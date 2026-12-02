@@ -39,12 +39,8 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         };
         let mut viewer = state.borrow_mut();
-        let old_theme = viewer.settings.theme;
         viewer.settings = Settings::from_ui(&ui);
         viewer.settings.save();
-        if viewer.settings.theme != old_theme {
-            viewer.update_blocks(&ui);
-        }
     });
 
     let weak = ui.as_weak();
@@ -163,31 +159,21 @@ fn load(path: &Path) -> Result<String, String> {
 /// settings cannot be read.
 const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Theme {
-    Dark,
-    Light,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    theme: Theme,
     accent: [u8; 3],
     /// Interface font size in points.
     font_size: f32,
-    /// Text color override; `None` uses the theme's default.
+    /// Text color override; `None` uses the default text color.
     text_color: Option<[u8; 3]>,
-    /// Background color override; `None` uses pure black (dark theme) or
-    /// pure white (light theme).
+    /// Background color override; `None` uses black.
     background: Option<[u8; 3]>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: Theme::Dark,
             accent: [79, 123, 208],
             font_size: desktop_font_size_pt(),
             text_color: None,
@@ -230,11 +216,6 @@ impl Settings {
 
     fn from_ui(ui: &AppWindow) -> Self {
         Self {
-            theme: if ui.get_dark() {
-                Theme::Dark
-            } else {
-                Theme::Light
-            },
             accent: [
                 channel(ui.get_accent_r()),
                 channel(ui.get_accent_g()),
@@ -343,24 +324,20 @@ impl Viewer {
     fn apply_to_ui(&self, ui: &AppWindow) {
         let settings = &self.settings;
         ui.set_font_size(settings.font_size * 4.0 / 3.0);
-        ui.set_dark(settings.theme == Theme::Dark);
 
         let accent = settings.accent;
         ui.set_accent_r(f32::from(accent[0]));
         ui.set_accent_g(f32::from(accent[1]));
         ui.set_accent_b(f32::from(accent[2]));
 
-        let [fg_r, fg_g, fg_b] = settings
-            .text_color
-            .unwrap_or_else(|| default_text_color(settings.theme));
+        let [fg_r, fg_g, fg_b] =
+            settings.text_color.unwrap_or([0x60, 0xff, 0x00]);
         ui.set_custom_fg(settings.text_color.is_some());
         ui.set_fg_r(f32::from(fg_r));
         ui.set_fg_g(f32::from(fg_g));
         ui.set_fg_b(f32::from(fg_b));
 
-        let [bg_r, bg_g, bg_b] = settings
-            .background
-            .unwrap_or_else(|| default_background(settings.theme));
+        let [bg_r, bg_g, bg_b] = settings.background.unwrap_or([0, 0, 0]);
         ui.set_custom_bg(settings.background.is_some());
         ui.set_bg_r(f32::from(bg_r));
         ui.set_bg_g(f32::from(bg_g));
@@ -368,10 +345,9 @@ impl Viewer {
     }
 
     fn update_blocks(&mut self, ui: &AppWindow) {
-        let dark = self.settings.theme == Theme::Dark;
         let base_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let blocks = match &self.document {
-            Ok(text) => markdown::blocks_from_markdown(text, base_dir, dark),
+            Ok(text) => markdown::blocks_from_markdown(text, base_dir),
             Err(err) => {
                 vec![markdown::plain_block(&format!(
                     "failed to read file: {err}"
@@ -525,37 +501,13 @@ fn find_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn default_text_color(theme: Theme) -> [u8; 3] {
-    match theme {
-        Theme::Dark => [0x60, 0xff, 0x00],
-        Theme::Light => [0x00, 0x00, 0x00],
-    }
-}
-
-fn default_background(theme: Theme) -> [u8; 3] {
-    match theme {
-        Theme::Dark => [0, 0, 0],
-        Theme::Light => [255, 255, 255],
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        Settings, Theme, default_text_color, find_all_case_insensitive,
-        parse_font_size,
-    };
-
-    #[test]
-    fn default_text_colors_follow_theme() {
-        assert_eq!(default_text_color(Theme::Dark), [0x60, 0xff, 0x00]);
-        assert_eq!(default_text_color(Theme::Light), [0x00, 0x00, 0x00]);
-    }
+    use super::{Settings, find_all_case_insensitive, parse_font_size};
 
     #[test]
     fn settings_round_trip() {
         let settings = Settings {
-            theme: Theme::Light,
             accent: [12, 34, 56],
             font_size: 13.5,
             text_color: Some([80, 220, 100]),
@@ -563,7 +515,6 @@ mod tests {
         };
         let text = rmsd_yaml::to_string(&settings).unwrap();
         let parsed: Settings = rmsd_yaml::from_str(&text).unwrap();
-        assert_eq!(parsed.theme, Theme::Light);
         assert_eq!(parsed.accent, [12, 34, 56]);
         assert_eq!(parsed.font_size, 13.5);
         assert_eq!(parsed.text_color, Some([80, 220, 100]));
@@ -573,7 +524,6 @@ mod tests {
     #[test]
     fn partial_settings_use_defaults() {
         let parsed: Settings = rmsd_yaml::from_str("font_size: 20\n").unwrap();
-        assert_eq!(parsed.theme, Theme::Dark);
         assert_eq!(parsed.font_size, 20.0);
         assert_eq!(parsed.text_color, None);
         assert_eq!(parsed.background, None);
