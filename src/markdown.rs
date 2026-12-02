@@ -31,6 +31,27 @@ const PARSER_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
     .union(Options::ENABLE_GFM);
 
+/// Colors for the structural bits of a document that would otherwise blend
+/// into the body text. Slint's styled-text renderer only accepts colors
+/// embedded in the markdown source, so the palette is baked into each block
+/// when it is parsed.
+#[derive(Clone, Copy)]
+struct MarkdownPalette {
+    bullet: &'static str,
+    number: &'static str,
+    inline_code: &'static str,
+    task_done: &'static str,
+    task_open: &'static str,
+}
+
+const PALETTE: MarkdownPalette = MarkdownPalette {
+    bullet: "#5fd7ff",
+    number: "#ff87d7",
+    inline_code: "#ffd75f",
+    task_done: "#87ff87",
+    task_open: "#ffaf5f",
+};
+
 pub fn plain_block(text: &str) -> Block {
     Block {
         kind: KIND_PARAGRAPH,
@@ -58,6 +79,7 @@ pub fn blocks_from_markdown(
 ) -> Vec<Block> {
     let syntaxes = syntaxes();
     let theme = theme_for(dark, themes());
+    let palette = PALETTE;
 
     // Footnotes are defined in a separate block, so re-parsing a block on its
     // own would not resolve its references. Replace them up front with their
@@ -96,6 +118,7 @@ pub fn blocks_from_markdown(
                         base_dir,
                         syntaxes,
                         theme,
+                        palette,
                     );
                 }
             }
@@ -225,6 +248,7 @@ fn push_block(
     base_dir: &Path,
     syntaxes: &SyntaxSet,
     theme: &Theme,
+    palette: MarkdownPalette,
 ) {
     match pending {
         Pending::Paragraph => {
@@ -245,28 +269,36 @@ fn push_block(
                 blocks.push(plain_block(&alt));
                 return;
             }
-            blocks.push(rich_block(KIND_PARAGRAPH, 0, src, false));
+            blocks.push(rich_block(KIND_PARAGRAPH, 0, src, false, palette));
         }
         Pending::Heading(level) => {
-            blocks.push(rich_block(KIND_HEADING, level as i32, src, true));
+            blocks.push(rich_block(
+                KIND_HEADING,
+                level as i32,
+                src,
+                true,
+                palette,
+            ));
         }
         Pending::Code(info) => {
             let lang = info.split_whitespace().next().unwrap_or("");
             let code = code_content(src);
             blocks.push(code_block(&code, lang, syntaxes, theme));
         }
-        Pending::List => push_list_blocks(blocks, src, syntaxes, theme),
+        Pending::List => {
+            push_list_blocks(blocks, src, syntaxes, theme, palette)
+        }
         Pending::Quote => {
             let body = quote_body(src, false);
-            blocks.push(rich_block(KIND_QUOTE, 0, &body, false));
+            blocks.push(rich_block(KIND_QUOTE, 0, &body, false, palette));
         }
         Pending::Alert(level) => {
             let body = quote_body(src, true);
-            blocks.push(rich_block(KIND_ALERT, level, &body, false));
+            blocks.push(rich_block(KIND_ALERT, level, &body, false, palette));
         }
         Pending::Footnote(name) => {
             let body = plain_text(src);
-            let styled_body = styled_markdown(src);
+            let styled_body = styled_markdown(src, palette);
             let marker = superscript(&name);
             let plain = format!("{marker} {body}");
             let styled_source = format!("**{marker}** {styled_body}");
@@ -291,7 +323,10 @@ fn push_block(
                     cells: ModelRc::new(VecModel::from(
                         cells
                             .into_iter()
-                            .map(|text| TableCell { text: text.into() })
+                            .map(|cell| TableCell {
+                                text: cell.text.into(),
+                                code: cell.code,
+                            })
                             .collect::<Vec<_>>(),
                     )),
                 })
@@ -332,9 +367,15 @@ fn text_block(kind: i32, level: i32, text: String) -> Block {
 
 /// Builds a block that keeps its inline markdown formatting through Slint's
 /// styled-text renderer, while `text` stays plain for selection and copying.
-fn rich_block(kind: i32, level: i32, src: &str, bold: bool) -> Block {
+fn rich_block(
+    kind: i32,
+    level: i32,
+    src: &str,
+    bold: bool,
+    palette: MarkdownPalette,
+) -> Block {
     let plain = plain_text(src);
-    let mut styled_source = styled_markdown(src);
+    let mut styled_source = styled_markdown(src, palette);
     if bold && !styled_source.trim().is_empty() {
         styled_source = format!("**{}**", styled_source.trim());
     }
@@ -357,7 +398,11 @@ fn styled_or_plain(styled_source: &str, plain: &str) -> StyledText {
 
 /// Renders the inline markdown of a block as Slint styled-text markdown,
 /// preserving emphasis, strikethrough, inline code, links and underline.
-fn styled_markdown(src: &str) -> String {
+///
+/// List markers and inline code are wrapped in explicit `<font>` tags: Slint
+/// would otherwise paint them with the body text color (or synthesize list
+/// markers itself without any formatting).
+fn styled_markdown(src: &str, palette: MarkdownPalette) -> String {
     let mut out = String::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut links: Vec<String> = Vec::new();
@@ -371,17 +416,27 @@ fn styled_markdown(src: &str) -> String {
                     out.push('\n');
                 }
                 let depth = lists.len().saturating_sub(1);
-                out.push_str(&"    ".repeat(depth));
+                // Non-breaking spaces indent nested items without letting the
+                // markdown parser mistake the line for an indented code block.
+                out.push_str(&"\u{a0}\u{a0}\u{a0}\u{a0}".repeat(depth));
                 match lists.last_mut() {
                     Some(Some(number)) => {
-                        out.push_str(&format!("{number}. "));
+                        out.push_str(&color_span(
+                            &format!("{number}."),
+                            palette.number,
+                        ));
+                        out.push(' ');
                         *number += 1;
                     }
-                    Some(None) => out.push_str(match depth % 3 {
-                        0 => "• ",
-                        1 => "◦ ",
-                        _ => "▪ ",
-                    }),
+                    Some(None) => {
+                        let bullet = match depth % 3 {
+                            0 => "•",
+                            1 => "◦",
+                            _ => "▪",
+                        };
+                        out.push_str(&color_span(bullet, palette.bullet));
+                        out.push(' ');
+                    }
                     None => {}
                 }
             }
@@ -412,11 +467,22 @@ fn styled_markdown(src: &str) -> String {
             Event::Text(text) => {
                 push_text(&mut out, &text, sub > 0, sup > 0);
             }
-            Event::Code(code) => out.push_str(&code_span(&code)),
+            Event::Code(code) => {
+                out.push_str(&color_span(
+                    &code_span(&code),
+                    palette.inline_code,
+                ));
+            }
             Event::SoftBreak => out.push(' '),
             Event::HardBreak => out.push('\n'),
             Event::TaskListMarker(checked) => {
-                out.push_str(if checked { "☑ " } else { "☐ " });
+                let (marker, color) = if checked {
+                    ("☑", palette.task_done)
+                } else {
+                    ("☐", palette.task_open)
+                };
+                out.push_str(&color_span(marker, color));
+                out.push(' ');
             }
             Event::FootnoteReference(name) => {
                 out.push_str(&superscript(&name));
@@ -660,6 +726,11 @@ fn code_span(code: &str) -> String {
     format!("{fence} {code} {fence}")
 }
 
+/// Wraps already-escaped inline markdown in a font color tag.
+fn color_span(text: &str, color: &str) -> String {
+    format!("<font color=\"{color}\">{text}</font>")
+}
+
 fn superscript(text: &str) -> String {
     text.chars().map(superscript_char).collect()
 }
@@ -846,16 +917,17 @@ fn push_list_blocks(
     src: &str,
     syntaxes: &SyntaxSet,
     theme: &Theme,
+    palette: MarkdownPalette,
 ) {
     let code_blocks = nested_code_blocks(src);
     if code_blocks.is_empty() {
-        blocks.push(rich_block(KIND_LIST, 0, src, false));
+        blocks.push(rich_block(KIND_LIST, 0, src, false, palette));
         return;
     }
 
     let items = top_level_items(src);
     let Some(first) = items.first() else {
-        blocks.push(rich_block(KIND_LIST, 0, src, false));
+        blocks.push(rich_block(KIND_LIST, 0, src, false, palette));
         return;
     };
 
@@ -875,14 +947,14 @@ fn push_list_blocks(
         // spacing is unchanged.
         let before = src[group_start..item.start].trim_end();
         if !before.is_empty() {
-            blocks.push(rich_block(KIND_LIST, 0, before, false));
+            blocks.push(rich_block(KIND_LIST, 0, before, false, palette));
         }
 
         let mut cursor = item.start;
         for (range, info, code) in nested {
             let before = src[cursor..range.start].trim_end();
             if !before.trim().is_empty() {
-                blocks.push(rich_block(KIND_LIST, 0, before, false));
+                blocks.push(rich_block(KIND_LIST, 0, before, false, palette));
             }
             let lang = info.split_whitespace().next().unwrap_or("");
             blocks.push(code_block(code, lang, syntaxes, theme));
@@ -890,14 +962,14 @@ fn push_list_blocks(
         }
         let after = src[cursor..item.end].trim_start_matches('\n');
         if !after.trim().is_empty() {
-            blocks.push(rich_block(KIND_LIST, 0, after, false));
+            blocks.push(rich_block(KIND_LIST, 0, after, false, palette));
         }
         group_start = item.end;
     }
 
     let tail = src[group_start..].trim_end_matches('\n');
     if !tail.trim().is_empty() {
-        blocks.push(rich_block(KIND_LIST, 0, tail, false));
+        blocks.push(rich_block(KIND_LIST, 0, tail, false, palette));
     }
 }
 
@@ -1047,11 +1119,20 @@ fn escape_markdown(text: &str) -> String {
     escaped
 }
 
-fn parse_table(src: &str) -> (Vec<String>, Vec<Vec<String>>) {
+/// A table cell's plain text plus whether it contained inline code. Slint
+/// table cells are plain text inputs, so the whole cell is tinted when the
+/// markdown marked part of it as code (commit IDs in reports, typically).
+#[derive(Default)]
+struct TableCellInfo {
+    text: String,
+    code: bool,
+}
+
+fn parse_table(src: &str) -> (Vec<TableCellInfo>, Vec<Vec<TableCellInfo>>) {
     let mut header = Vec::new();
     let mut rows = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut cell = String::new();
+    let mut row: Vec<TableCellInfo> = Vec::new();
+    let mut cell = TableCellInfo::default();
 
     for event in Parser::new_ext(src, PARSER_OPTIONS) {
         match event {
@@ -1063,12 +1144,18 @@ fn parse_table(src: &str) -> (Vec<String>, Vec<Vec<String>>) {
             Event::End(TagEnd::TableRow) => {
                 rows.push(std::mem::take(&mut row));
             }
-            Event::Start(Tag::TableCell) => cell.clear(),
+            Event::Start(Tag::TableCell) => {
+                cell = TableCellInfo::default();
+            }
             Event::End(TagEnd::TableCell) => {
                 row.push(std::mem::take(&mut cell));
             }
-            Event::Text(text) | Event::Code(text) => cell.push_str(&text),
-            Event::SoftBreak | Event::HardBreak => cell.push(' '),
+            Event::Text(text) => cell.text.push_str(&text),
+            Event::Code(text) => {
+                cell.text.push_str(&text);
+                cell.code = true;
+            }
+            Event::SoftBreak | Event::HardBreak => cell.text.push(' '),
             _ => {}
         }
     }
@@ -1077,7 +1164,10 @@ fn parse_table(src: &str) -> (Vec<String>, Vec<Vec<String>>) {
 }
 
 /// Renders a table as monospace text with aligned columns.
-fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
+fn render_table(
+    header: &[TableCellInfo],
+    rows: &[Vec<TableCellInfo>],
+) -> String {
     let columns = rows
         .iter()
         .map(Vec::len)
@@ -1088,12 +1178,12 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
     let mut widths = vec![0usize; columns];
     for (column, cell) in header.iter().enumerate() {
         widths[column] =
-            widths[column].max(UnicodeWidthStr::width(cell.as_str()));
+            widths[column].max(UnicodeWidthStr::width(cell.text.as_str()));
     }
     for row in rows {
         for (column, cell) in row.iter().enumerate() {
             widths[column] =
-                widths[column].max(UnicodeWidthStr::width(cell.as_str()));
+                widths[column].max(UnicodeWidthStr::width(cell.text.as_str()));
         }
     }
 
@@ -1112,12 +1202,19 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
     table
 }
 
-fn push_table_row(table: &mut String, cells: &[String], widths: &[usize]) {
+fn push_table_row(
+    table: &mut String,
+    cells: &[TableCellInfo],
+    widths: &[usize],
+) {
     for (column, width) in widths.iter().enumerate() {
         if column > 0 {
             table.push_str(" | ");
         }
-        let cell = cells.get(column).map(String::as_str).unwrap_or("");
+        let cell = cells
+            .get(column)
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("");
         table.push_str(cell);
         let padding = width.saturating_sub(UnicodeWidthStr::width(cell));
         for _ in 0..padding {
@@ -1244,18 +1341,62 @@ mod tests {
     #[test]
     fn inline_styles_are_preserved_in_styled_markdown() {
         assert_eq!(
-            styled_markdown("a **bold** and *italic* and ~~gone~~ and `code`"),
-            "a **bold** and *italic* and ~~gone~~ and ` code `"
+            styled_markdown(
+                "a **bold** and *italic* and ~~gone~~ and `code`",
+                PALETTE
+            ),
+            format!(
+                "a **bold** and *italic* and ~~gone~~ and <font \
+                 color=\"{}\">` code `</font>",
+                PALETTE.inline_code
+            )
         );
         assert_eq!(
-            styled_markdown("***all this text is important***"),
+            styled_markdown("***all this text is important***", PALETTE),
             "***all this text is important***"
         );
-        assert_eq!(styled_markdown("<ins>under</ins>"), "<u>under</u>");
-        assert_eq!(styled_markdown("a <b>bold</b> word"), "a **bold** word");
+        assert_eq!(
+            styled_markdown("<ins>under</ins>", PALETTE),
+            "<u>under</u>"
+        );
+        assert_eq!(
+            styled_markdown("a <b>bold</b> word", PALETTE),
+            "a **bold** word"
+        );
         assert!(
             StyledText::from_markdown(&styled_markdown(
-                "a **bold** and *italic* and ~~gone~~ and `code`"
+                "a **bold** and *italic* and ~~gone~~ and `code`",
+                PALETTE
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn list_markers_and_inline_code_use_palette_colors() {
+        assert_eq!(
+            styled_markdown("- one\n- two", PALETTE),
+            format!(
+                "<font color=\"{0}\">•</font> one\n<font \
+                 color=\"{0}\">•</font> two",
+                PALETTE.bullet
+            )
+        );
+        assert_eq!(
+            styled_markdown("1. one\n2. two", PALETTE),
+            format!(
+                "<font color=\"{0}\">1.</font> one\n<font \
+                 color=\"{0}\">2.</font> two",
+                PALETTE.number
+            )
+        );
+        let generated = styled_markdown("`foo`", PALETTE);
+        assert!(generated.contains(PALETTE.inline_code));
+        assert!(StyledText::from_markdown(&generated).is_ok());
+        assert!(
+            StyledText::from_markdown(&styled_markdown(
+                "- one\n  - nested\n1. first\n2. second",
+                PALETTE
             ))
             .is_ok()
         );
@@ -1264,16 +1405,17 @@ mod tests {
     #[test]
     fn links_are_preserved_in_styled_markdown() {
         assert_eq!(
-            styled_markdown("[docs](https://example.com/a)"),
+            styled_markdown("[docs](https://example.com/a)", PALETTE),
             "[docs](https://example.com/a)"
         );
         assert_eq!(
-            styled_markdown("[a b](<https://example.com/a b>)"),
+            styled_markdown("[a b](<https://example.com/a b>)", PALETTE),
             "[a b](<https://example.com/a%20b>)"
         );
         assert!(
             StyledText::from_markdown(&styled_markdown(
-                "[docs](https://example.com/a)"
+                "[docs](https://example.com/a)",
+                PALETTE
             ))
             .is_ok()
         );
@@ -1286,7 +1428,8 @@ mod tests {
         assert_eq!(plain_text("- [x] done\n- [ ] todo"), "• ☑ done\n• ☐ todo");
         assert!(
             StyledText::from_markdown(&styled_markdown(
-                "H<sub>2</sub>O and x<sup>2</sup>"
+                "H<sub>2</sub>O and x<sup>2</sup>",
+                PALETTE
             ))
             .is_ok()
         );
@@ -1317,7 +1460,7 @@ mod tests {
             "H<sub>2</sub>O x<sup>2</sup>",
         ];
         for sample in samples {
-            let generated = styled_markdown(sample);
+            let generated = styled_markdown(sample, PALETTE);
             assert!(
                 StyledText::from_markdown(&generated).is_ok(),
                 "{sample:?} -> {generated:?}"

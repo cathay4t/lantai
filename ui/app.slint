@@ -2,6 +2,7 @@ import { ScrollView, Slider, Button, CheckBox, LineEdit } from "std-widgets.slin
 
 export struct TableCell {
     text: string,
+    code: bool,
 }
 
 export struct TableRow {
@@ -330,6 +331,8 @@ export component AppWindow inherits Window {
     property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : (dark ? #60ff00 : #000000);
     property <color> bg: custom-bg ? rgb(bg-r, bg-g, bg-b) : (dark ? #000000 : #ffffff);
     property <color> accent: rgb(accent-r, accent-g, accent-b);
+    // Must match MarkdownPalette::inline_code in src/markdown.rs.
+    property <color> inline-code-color: #ffd75f;
     property <color> selection: accent.with-alpha(0.4);
     // Mixing a little foreground into the background keeps the block visible
     // even when the background is pure black, where `brighter()` is a no-op.
@@ -586,9 +589,13 @@ export component AppWindow inherits Window {
                                             padding-bottom: 5px;
                                             SelectableText {
                                                 text: cell.text;
-                                                text-color: root.fg;
+                                                text-color: cell.code ? root.inline-code-color : root.fg;
                                                 selection-color: root.selection;
                                                 text-size: root.font-size * 0.92;
+                                                // Backticked table cells are inline code, so
+                                                // render them with the same monospace family
+                                                // as fenced code blocks.
+                                                text-family: cell.code ? root.mono-family : "";
                                                 weight: row.header ? 700 : 400;
                                                 wrap: word-wrap;
                                                 vertical-alignment: center;
