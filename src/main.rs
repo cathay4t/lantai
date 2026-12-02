@@ -527,8 +527,8 @@ fn find_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
 
 fn default_text_color(theme: Theme) -> [u8; 3] {
     match theme {
-        Theme::Dark => [212, 212, 212],
-        Theme::Light => [36, 36, 36],
+        Theme::Dark => [0x60, 0xff, 0x00],
+        Theme::Light => [0x00, 0x00, 0x00],
     }
 }
 
@@ -541,7 +541,16 @@ fn default_background(theme: Theme) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, Theme, find_all_case_insensitive, parse_font_size};
+    use super::{
+        Settings, Theme, default_text_color, find_all_case_insensitive,
+        parse_font_size,
+    };
+
+    #[test]
+    fn default_text_colors_follow_theme() {
+        assert_eq!(default_text_color(Theme::Dark), [0x60, 0xff, 0x00]);
+        assert_eq!(default_text_color(Theme::Light), [0x00, 0x00, 0x00]);
+    }
 
     #[test]
     fn settings_round_trip() {

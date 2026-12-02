@@ -204,9 +204,9 @@ export component AppWindow inherits Window {
     in-out property <bool> dark: true;
     in-out property <bool> custom-fg: false;
     in-out property <bool> custom-bg: false;
-    in-out property <float> fg-r: 212;
-    in-out property <float> fg-g: 212;
-    in-out property <float> fg-b: 212;
+    in-out property <float> fg-r: 96;
+    in-out property <float> fg-g: 255;
+    in-out property <float> fg-b: 0;
     in-out property <float> bg-r: 0;
     in-out property <float> bg-g: 0;
     in-out property <float> bg-b: 0;
@@ -327,7 +327,7 @@ export component AppWindow inherits Window {
     callback search-requested(string, bool);
     callback block-positioned(int, length);
 
-    property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : (dark ? #d4d4d4 : #242424);
+    property <color> fg: custom-fg ? rgb(fg-r, fg-g, fg-b) : (dark ? #60ff00 : #000000);
     property <color> bg: custom-bg ? rgb(bg-r, bg-g, bg-b) : (dark ? #000000 : #ffffff);
     property <color> accent: rgb(accent-r, accent-g, accent-b);
     property <color> selection: accent.with-alpha(0.4);
